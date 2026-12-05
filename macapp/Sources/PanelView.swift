@@ -138,9 +138,13 @@ struct PanelView: View {
             if ordered.contains(where: { !($0.daily?.days ?? []).isEmpty }) {
                 DailyLegend(unsampled: ordered.contains { w in
                     (w.daily?.days ?? []).contains { $0.estimatedPct > 0.005 }
+                }, restarted: ordered.contains { w in
+                    (w.daily?.days ?? []).contains { $0.isBefore }
                 })
             }
-            if !ordered.isEmpty { BurnLegend() }
+            if !ordered.isEmpty {
+                BurnLegend(restarted: ordered.contains { ($0.earlier ?? []).count > 1 })
+            }
             if let p = store.payload, let hours = p.hoursLabel, let days = p.sampleDays {
                 // The pace model is only as good as the rhythm behind it, so the
                 // rhythm is stated rather than hidden in a tooltip.

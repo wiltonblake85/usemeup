@@ -327,13 +327,23 @@ def pace_basis(win: Dict[str, Any], weights: Optional[Dict[str, Any]],
     d_now = duty_at(pts, now)
     used = float(win.get("used_pct") or 0)
 
+    # A meter that went back to zero inside the window (burn.project passes the
+    # moment on as restart_at) is read from there. On 2026-12-05 a week at 22%
+    # restarted at 0% on day four, and with the slope still measured from the
+    # window's start it read "2% in four days, landing near 4%".
+    restart = _parse(p.get("restart_at"))
+    if restart is not None and not (t0 < restart <= now):
+        restart = None
+    d_r = duty_at(pts, restart) if restart is not None else 0.0
+    lo = restart if restart is not None else t0
+
     # Slope measured in working time, not wall time, so an overnight gap in the
     # samples is not read as a slowdown.
     ser = []
     for s in (p.get("series") or []):
         t = _parse(s.get("t"))
         pct = s.get("pct")
-        if t is not None and pct is not None and t0 <= t <= now:
+        if t is not None and pct is not None and lo <= t <= now:
             ser.append((t, float(pct)))
 
     observed, span = None, 0.0
@@ -354,7 +364,7 @@ def pace_basis(win: Dict[str, Any], weights: Optional[Dict[str, Any]],
     # A slope of zero from nothing is the failure described above. A slope of
     # zero from a window that history expected to be moving by now, and is not,
     # is a measurement.
-    if idle_window(used, d_now, prior):
+    if idle_window(used, d_now - d_r, prior):
         slope, basis = 0.0, "idle"
 
     if slope is None:
@@ -370,6 +380,7 @@ def pace_basis(win: Dict[str, Any], weights: Optional[Dict[str, Any]],
         "rate_per_active_hour": ((slope / active_hours)
                                  if (slope is not None and active_hours > 0) else None),
         "t0": t0, "t1": t1, "now": now, "used": used,
+        "restart": restart, "d_restart": d_r,
     }
 
 
@@ -514,8 +525,26 @@ def build_window(win: Dict[str, Any], weights: Optional[Dict[str, Any]],
     if not ws or ris is None:
         return None
 
+    t0 = _parse(p.get("window_start"))
+    t1 = _parse(p.get("resets_at"))
+    now = _parse(p.get("now"))
+    if t0 is None or t1 is None or now is None:
+        return None
+    # A restarted meter has its whole allowance again and only the time from
+    # the restart to the reset to spend it in, so pace is measured over that
+    # stretch: how much of it is gone against how much of the 100% is.
+    restart = _parse(p.get("restart_at"))
+    if restart is not None and not (t0 < restart <= now):
+        restart = None
+    d_r = b.get("d_restart", 0.0) if (b["on"] and restart is not None) else 0.0
+
     clock_pct = (ws - ris) / ws * 100.0
-    elapsed_pct = (b["d_now"] * 100.0) if b["on"] else clock_pct
+    if restart is None:
+        elapsed_pct = (b["d_now"] * 100.0) if b["on"] else clock_pct
+    elif b["on"]:
+        elapsed_pct = (b["d_now"] - d_r) / max(1e-9, 1.0 - d_r) * 100.0
+    else:
+        elapsed_pct = (now - restart) / max(1.0, t1 - restart) * 100.0
     gap = used - elapsed_pct
     if used >= 100:
         # Pace is a claim about the future and a spent window has none. At 100%
@@ -531,12 +560,6 @@ def build_window(win: Dict[str, Any], weights: Optional[Dict[str, Any]],
     else:
         verdict, consequence, tone = verdict_for(gap)
 
-    t0 = _parse(p.get("window_start"))
-    t1 = _parse(p.get("resets_at"))
-    now = _parse(p.get("now"))
-    if t0 is None or t1 is None or now is None:
-        return None
-
     proj_end = b["end"] if b["on"] else float(p.get("projected_end_pct") or used)
     # None means there is no basis to project from yet. The axis falls back to
     # where the window already stands while the headline says so out loud.
@@ -544,9 +567,18 @@ def build_window(win: Dict[str, Any], weights: Optional[Dict[str, Any]],
     y_max = axis_top(pe)
 
     observed = [[_parse(s["t"]), float(s["pct"])] for s in series if _parse(s.get("t")) is not None]
+    # What the meter read before it restarted: drawn, but apart from `observed`,
+    # so no reader takes it for the figure that counts now.
+    earlier = ([[_parse(s["t"]), float(s["pct"])] for s in (p.get("earlier") or [])
+                if _parse(s.get("t")) is not None] if restart is not None else [])
 
     if b["on"]:
-        reference = [[t, v * 100.0] for t, v in b["curve"]]
+        if restart is None:
+            reference = [[t, v * 100.0] for t, v in b["curve"]]
+        else:
+            left = max(1e-9, 1.0 - d_r)
+            reference = [[restart, 0.0]] + [[t, (v - d_r) / left * 100.0]
+                                            for t, v in b["curve"] if t > restart]
         if b["slope"] is None:
             projection, exhausted = [], None
         else:
@@ -555,17 +587,23 @@ def build_window(win: Dict[str, Any], weights: Optional[Dict[str, Any]],
             projection = fwd
             exhausted = b["exhausted"]
     else:
-        reference = [[t0, 0.0], [t1, 100.0]]
+        reference = [[restart if restart is not None else t0, 0.0], [t1, 100.0]]
         projection = [[now, used], [t1, proj_end]]
         exhausted = _parse(p.get("exhausted_at"))
 
     elapsed_days = (ws - ris) / 86400.0
     total_days = ws / 86400.0
-    kicker = "%s%.0f%% of %s elapsed" % (
-        ("day %d of %d · " % (int(elapsed_days) + 1, round(total_days))) if total_days >= 2 else "",
-        elapsed_pct,
-        "your working time" if b["on"] else "the window",
-    )
+    day_of = ("day %d of %d · " % (int(elapsed_days) + 1, round(total_days))) if total_days >= 2 else ""
+    if restart is None:
+        kicker = "%s%.0f%% of %s elapsed" % (
+            day_of, elapsed_pct, "your working time" if b["on"] else "the window")
+    else:
+        # The share that has elapsed is of the stretch the allowance now has to
+        # last, restart to reset, and the line has to say so: "3% elapsed" on
+        # day four of seven reads as a mistake otherwise.
+        kicker = "%smeter back at 0%% since %s · %.0f%% of %s from then to reset elapsed" % (
+            day_of, _fmt_when(restart, now), elapsed_pct,
+            "your working time" if b["on"] else "the time")
 
     # The headline is where this window ENDS UP, because that is the question
     # being asked: will I get cut off before I am done. "a little under pace"
@@ -600,10 +638,14 @@ def build_window(win: Dict[str, Any], weights: Optional[Dict[str, Any]],
         # Name the source. A figure drawn mostly from past weeks must not read
         # as a measurement of this one.
         days = (b.get("prior") or {}).get("days_observed")
+        # History recorded on another plan has been converted to this plan's
+        # points (plan.py). Say so: the conversion is the published ratio of
+        # the two allowances, not something measured.
+        conv = ", converted to this plan's points" if (b.get("prior") or {}).get("converted") else ""
         if days and b["basis"] == "history":
-            bits.append("projected from %.0f days of history" % days)
+            bits.append("projected from %.0f days of history%s" % (days, conv))
         elif days and b["basis"] == "blend":
-            bits.append("this window blended with %.0f days of history" % days)
+            bits.append("this window blended with %.0f days of history%s" % (days, conv))
     else:
         bits.append("burning %.2f%% per hour" % float(p.get("rate_pct_per_hour") or 0.0))
 
@@ -642,6 +684,9 @@ def build_window(win: Dict[str, Any], weights: Optional[Dict[str, Any]],
         "reference": _thin(reference),
         "observed": _thin(observed),
         "projection": _thin(projection),
+        # Both None unless the meter restarted inside this window.
+        "restart_at": round(restart, 3) if restart is not None else None,
+        "earlier": _thin(earlier) if earlier else None,
     }
 
 
@@ -693,6 +738,15 @@ def _clock(epoch: float) -> str:
     return _hr12(d.hour)
 
 
+def _a(figure: str) -> str:
+    """"a" or "an" before a figure, as it is said aloud: an 8.9%, an 11.0%."""
+    return "an" if figure.startswith(("8", "11.", "18.")) else "a"
+
+
+def _plan_name(plan: Optional[str]) -> Optional[str]:
+    return str(plan).strip().capitalize() if plan else None
+
+
 def _today_line(share: float, today: Optional[Dict[str, Any]],
                 bank: Optional[float]) -> Optional[str]:
     """What today has spent against what it may spend, as one fragment."""
@@ -707,19 +761,21 @@ def _today_line(share: float, today: Optional[Dict[str, Any]],
     if avail <= 0:
         return ("today: %s used, with nothing left for it, since earlier days went %s "
                 "over their shares" % (_pct1(used), _pct1(-bank)))
+    art = _a(_pct1(share))
     if abs(bank) < 0.05:
-        allowance = "a %s share" % _pct1(share)
+        allowance = "%s %s share" % (art, _pct1(share))
     elif bank > 0:
-        allowance = "%s (a %s share plus %s unspent on earlier days)" % (
-            _pct1(avail), _pct1(share), _pct1(bank))
+        allowance = "%s (%s %s share plus %s unspent on earlier days)" % (
+            _pct1(avail), art, _pct1(share), _pct1(bank))
     else:
-        allowance = "%s (a %s share less %s overspent on earlier days)" % (
-            _pct1(avail), _pct1(share), _pct1(-bank))
+        allowance = "%s (%s %s share less %s overspent on earlier days)" % (
+            _pct1(avail), art, _pct1(share), _pct1(-bank))
     tail = ("%s left" % _pct1(left)) if left >= 0 else ("%s over" % _pct1(-left))
     return "today: %s of %s, %s" % (_pct1(used), allowance, tail)
 
 
-def daily_view(d: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+def daily_view(d: Optional[Dict[str, Any]],
+               restart: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """The current week as seven bars, for the drop-down to draw.
 
     daily.build has done the arithmetic: days cut at the hour the week resets,
@@ -730,8 +786,14 @@ def daily_view(d: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     the sentences, so the app only draws.
 
     Fields: share_pct, days [{t0, t1, status, used_pct, measured_pct,
-    estimated_pct, available_pct (today only)}], today, note. None for a
-    window with no daily view; {"error": ...} when building one failed.
+    estimated_pct, share_pct, available_pct (today only)}], today, note. None
+    for a window with no daily view; {"error": ...} when building one failed.
+
+    In a week whose meter restarted (daily.py), restart_at is set, days before
+    it carry before_restart instead of a share, each later day carries its own
+    share_pct, and the top-level share_pct is a full day's share since the
+    restart. `restart` is the window's own restart (history.attach_restarts),
+    read only for the plan change that caused it, if one did.
     """
     if not d:
         return None
@@ -741,7 +803,8 @@ def daily_view(d: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     wk = next((x for x in weeks if x.get("current")), None)
     if not wk:
         return None
-    share = float(d.get("allotment_pct") or 0.0)
+    share = float(wk.get("day_share_pct") or d.get("allotment_pct") or 0.0)
+    r_at = _parse(wk.get("restart_at"))
     days = []
     for b in wk.get("days") or []:
         t0, t1 = _parse(b.get("start")), _parse(b.get("end"))
@@ -751,6 +814,10 @@ def daily_view(d: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
                "used_pct": b.get("consumed_pct") or 0.0,
                "measured_pct": b.get("measured_pct") or 0.0,
                "estimated_pct": b.get("estimated_pct") or 0.0}
+        if b.get("before_restart"):
+            bar["before_restart"] = True
+        else:
+            bar["share_pct"] = b.get("allotment_pct")
         if b.get("status") == "today":
             bar["available_pct"] = b.get("available_pct")
         days.append(bar)
@@ -761,20 +828,55 @@ def daily_view(d: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     reset = _parse(wk.get("resets_at"))
     if reset is not None:
         hour = _clock(reset)
-        notes.append("days run %s to %s, the time the week resets, so the seven bars "
-                     "add up to the week" % (hour, hour))
+        if r_at is None:
+            notes.append("days run %s to %s, the time the week resets, so the seven bars "
+                         "add up to the week" % (hour, hour))
+        else:
+            notes.append("days run %s to %s, the time the week resets" % (hour, hour))
+    if r_at is not None:
+        when = _fmt_when(r_at)
+        why = ""
+        change = (restart or {}).get("plan")
+        r_own = _parse((restart or {}).get("at"))
+        if change and r_own is not None and abs(r_own - r_at) < 60:
+            old, new = _plan_name(change.get("from")), _plan_name(change.get("to"))
+            why = (", when the plan changed from %s to %s" % (old, new)) if (old and new) \
+                else ", when the plan changed"
+        notes.append("the meter went from %.0f%% back to 0%% %s %s%s" % (
+            float(wk.get("restart_from_pct") or 0.0), "on" if " at " in when else "at",
+            when, why))
+        notes.append("greyed days came before that and no longer count")
+        if share >= 99.995:
+            # Under a day was left. "100.0% for a whole day" would describe a
+            # day the week does not have.
+            notes.append("the whole 100% since then is for the time left before the reset")
+        else:
+            notes.append("the 100%% since then is spread over the time left before the reset, "
+                         "%s for a whole day" % _pct1(share))
     unsampled = sum(float(g.get("pct") or 0.0) for g in wk.get("gaps") or [])
     if unsampled >= 0.05:
         notes.append("%s of this week came while nothing was sampling, so its timing "
                      "is unknown" % _pct1(unsampled))
     past = [x for x in weeks if not x.get("current")]
     if past:
-        notes.append("past weeks, newest first: %s" % ", ".join(
-            "%.0f%%" % float(x.get("total_pct") or 0.0) for x in past))
+        # A week from another plan was a share of a different allowance. Once
+        # any is converted (daily._week, plan.py), all are given in today's
+        # points, and the note says which kind of figure it is.
+        conv = any(x.get("converted") for x in past)
+
+        def total(x):
+            v = x.get("total_now_pct") if conv else None
+            return float(v if v is not None else (x.get("total_pct") or 0.0))
+        notes.append("%s, newest first: %s" % (
+            "past weeks in this plan's points" if conv else "past weeks",
+            ", ".join("%.0f%%" % total(x) for x in past)))
     return {
         "share_pct": round(share, 2),
         "days": days,
-        "today": _today_line(share, wk.get("today"), wk.get("bank_before_today_pct")),
+        "restart_at": round(r_at, 3) if r_at is not None else None,
+        # Today's own share, which after a restart is not a seventh of the week.
+        "today": _today_line(float((wk.get("today") or {}).get("allotment_pct") or share),
+                             wk.get("today"), wk.get("bank_before_today_pct")),
         # A fragment like every server string: the client capitalises the start.
         "note": (notes[0] + "".join(". " + n[0].upper() + n[1:] for n in notes[1:]) + "."
                  if notes else None),
@@ -820,7 +922,7 @@ def axis_top(landing):
 
 
 SERIES_FIELDS = ("t0", "t1", "now", "y_max", "elapsed_pct",
-                 "reference", "observed", "projection")
+                 "reference", "observed", "projection", "restart_at", "earlier")
 
 
 def _resets_in(ts: Optional[str]) -> Optional[int]:
@@ -1099,7 +1201,8 @@ def menubar(usage: Dict[str, Any], limits: Dict[str, Any],
         c = {k: w[k] for k in MENUBAR_FIELDS if k in w}
         if series:
             c.update({k: w[k] for k in SERIES_FIELDS if k in w})
-            dv = daily_view((by_key.get(w.get("key")) or {}).get("daily"))
+            raw = by_key.get(w.get("key")) or {}
+            dv = daily_view(raw.get("daily"), raw.get("restart"))
             if dv:
                 c["daily"] = dv
         c["resets_in"] = _resets_in(w.get("resets_at"))

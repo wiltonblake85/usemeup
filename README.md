@@ -182,6 +182,50 @@ placed gap usage by local transcript volume. Cloud sessions leave no transcripts
 here, so the proxy was blind to the work it was meant to locate and drew four
 near-empty days that had been busy.
 
+### When the meter goes back to zero mid-week
+
+Sometimes a weekly figure drops to 0% before its reset. Anthropic has done it
+to mine twice (97% to 0% on October 6, 94% to 0% on November 24), and changing
+plans does it too. The reset time stays where it was, so until 0.1.9 UseMeUp
+read a restarted week as one I had barely touched. Mine said *landing near
+4% at reset* forty minutes after going from 22% to 0%, and it was still banking
+three days of unspent share against a meter that had forgotten them.
+
+Now a fall of two points or more inside one window counts as a restart, and
+UseMeUp measures everything from it. The pace line starts at the restart and still
+ends at 100% at the reset, because the whole allowance is back and that stretch
+is all the time there is to spend it in. The forecast takes its slope from the
+readings after it. In the daily bars, the days before it turn grey and stop
+counting, the bank starts again at zero, and the 100% spreads by time over
+what is left of the week. The restart's own day gets a part-day's share and the
+days after it get more than a seventh. The burn-up chart keeps the old meter's
+line in grey, ending at a dotted rule where the restart happened.
+
+### When you change plans
+
+A percentage is a share of your plan's allowance, and nothing in the reading
+says which plan. Move to a plan with half the weekly allowance and the same
+work costs twice the points. The forecast for a young week comes from what past
+weeks cost, so after a move down it promises about half of what the week will
+take, and keeps doing so until the old weeks age out of the 90 days of samples.
+
+Tell UseMeUp once:
+
+```sh
+usemeup plan-change --from ultra --to max
+```
+
+It takes the time from the meter's own restart and writes
+`~/.usemeup/plan.json`. From then on UseMeUp counts every earlier point at the
+ratio of the two weekly allowances: Pro 1, Max 5, Ultra 10, as Anthropic's help
+centre states them. `--factor` covers a plan missing from that table. A
+forecast drawn from converted history says so under its chart, and the note
+under the bars lists past weeks in the current plan's points.
+
+Anthropic publishes that ratio; UseMeUp can't measure it, because the meter
+only ever reports a percentage. It converts weekly windows only. The
+5-hour window's forecast comes from its own few hours, never from history.
+
 ## The menu bar app (macOS)
 
 `macapp/` is a small SwiftUI front end over the same local server. The bar shows
@@ -387,6 +431,7 @@ gives nothing, so it reads the credential too. The response says so in `fallback
 | `rate_limits.py` | macOS Keychain, or `~/.claude/.credentials.json` | api.anthropic.com only | **yes**, in memory |
 | `statusline.py` | stdin from Claude Code, `~/.usemeup/statusline.json` | none | none |
 | `history.py`, `burn.py`, `daily.py`, `coverage.py` | recorded samples | none | none |
+| `plan.py` | `~/.usemeup/plan.json`, which `usemeup plan-change` writes | none | none |
 | `panel.py` | the samples and the transcript index | none | none |
 | `store.py` | your transcripts (read-only), writes `~/.usemeup/usage.db` | none | none |
 | `parse_usage.py` | `~/.usemeup/usage.db` | none | none |

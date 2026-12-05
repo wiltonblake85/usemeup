@@ -19,12 +19,31 @@ import SwiftUI
 ///   dashed rule    the daily share (a seventh of the week)
 ///   short dashes   on today's bar: what today may spend, its share plus any
 ///                  share earlier days left unspent
+///   grey bar       a day before the meter went back to 0% (a plan change, or
+///                  a reset Anthropic made early). It no longer counts, so it
+///                  has no share and is never over one. From the restart on,
+///                  each day's share is its own and the rule steps with it.
 struct DailyChart: View {
     let window: UsageWindow
     let daily: DailyView
 
     private var days: [DailyBar] { daily.days ?? [] }
+    /// A full day's share: a seventh of the week, or after a restart a whole
+    /// day's part of the 100% the meter restarted with.
     private var share: Double { daily.sharePct ?? 100.0 / 7 }
+
+    /// The day's own share, or nil for a day before a restart.
+    private func share(_ d: DailyBar) -> Double? {
+        d.isBefore ? nil : (d.sharePct ?? share)
+    }
+
+    /// True in every week whose meter did not restart: one share, one rule.
+    private var uniform: Bool {
+        days.allSatisfy { !$0.isBefore && abs(($0.sharePct ?? share) - share) < 0.01 }
+    }
+
+    /// The tallest share any day has.
+    private var shareTop: Double { days.compactMap { share($0) }.max() ?? share }
 
     /// The burn-up chart's used colour, except that an alert window's bars go
     /// orange: red is kept for the part of a day over its share, and the two
@@ -40,11 +59,15 @@ struct DailyChart: View {
     /// Follows what was spent, not what could be: after a quiet stretch
     /// today's allowance can be several times the share and would flatten
     /// every bar. An allowance above the top is drawn at the top edge.
+    ///
+    /// A restart late in a week leaves one day holding most of the allowance;
+    /// twice that would squash every bar, so a share that large gets only the
+    /// room its label needs.
     private var yTop: Double {
-        max(share * 2.2, (days.map(\.usedPct).max() ?? 0) * 1.22)
+        max(shareTop * (shareTop > 45 ? 1.15 : 2.2), (days.map(\.usedPct).max() ?? 0) * 1.22)
     }
 
-    private enum Kind { case measured, unsampled, over }
+    private enum Kind { case measured, unsampled, over, before }
 
     private struct Segment: Identifiable {
         let id: String
@@ -60,6 +83,7 @@ struct DailyChart: View {
         let y: Double
         let text: String
         let over: Bool
+        let before: Bool
     }
 
     /// Points of plot height in a 116 pt chart, less the day labels. Used only
@@ -76,17 +100,24 @@ struct DailyChart: View {
 
     /// Over by at least what one decimal place shows, so a day at 14.30%
     /// against a 14.29% share never reads "+0.0% over".
-    private func isOver(_ d: DailyBar) -> Bool { d.usedPct - share >= 0.05 }
+    private func isOver(_ d: DailyBar) -> Bool {
+        guard let s = share(d) else { return false }
+        return d.usedPct - s >= 0.05
+    }
 
     private var segments: [Segment] {
         var out: [Segment] = []
         for d in days where !d.isFuture && d.usedPct > 0 {
             let (a, b) = span(d)
             var parts: [(Double, Double, Kind)] = []
-            let measured = min(d.measuredPct, d.usedPct)
-            if measured > 0 { parts.append((0, measured, .measured)) }
-            if d.usedPct - measured > 0.005 { parts.append((measured, d.usedPct, .unsampled)) }
-            if isOver(d) { parts.append((share, d.usedPct, .over)) }
+            if d.isBefore {
+                parts.append((0, d.usedPct, .before))
+            } else {
+                let measured = min(d.measuredPct, d.usedPct)
+                if measured > 0 { parts.append((0, measured, .measured)) }
+                if d.usedPct - measured > 0.005 { parts.append((measured, d.usedPct, .unsampled)) }
+                if isOver(d), let s = share(d) { parts.append((s, d.usedPct, .over)) }
+            }
             for (i, p) in parts.enumerated() {
                 out.append(Segment(id: "\(d.t0)-\(i)", from: a, to: b, lo: p.0, hi: p.1, kind: p.2))
             }
@@ -97,14 +128,15 @@ struct DailyChart: View {
     private var figures: [Figure] {
         days.filter { !$0.isFuture && $0.usedPct > 0 }.map { d in
             let over = isOver(d)
+            let s = share(d) ?? 0
             // A figure just under the share line would sit on it, struck
             // through. It goes just above the line instead, still centred
-            // over its own bar.
-            let crowded = !over && points(share - d.usedPct) < 13
+            // over its own bar. A day before a restart has no line to sit on.
+            let crowded = !over && !d.isBefore && points(s - d.usedPct) < 13
             return Figure(id: d.t0, x: Date(timeIntervalSince1970: (d.t0 + d.t1) / 2),
-                          y: crowded ? share : d.usedPct,
-                          text: over ? "+\(Self.pct(d.usedPct - share)) over" : Self.pct(d.usedPct),
-                          over: over)
+                          y: crowded ? s : d.usedPct,
+                          text: over ? "+\(Self.pct(d.usedPct - s)) over" : Self.pct(d.usedPct),
+                          over: over, before: d.isBefore)
         }
     }
 
@@ -113,6 +145,7 @@ struct DailyChart: View {
         case .measured:  return hue
         case .unsampled: return hue.opacity(0.35)
         case .over:      return .red.opacity(0.9)
+        case .before:    return DailyStyle.beforeInk
         }
     }
 
@@ -136,9 +169,21 @@ struct DailyChart: View {
             }
             // Named in the legend and on the y axis rather than in the plot,
             // where its label would land on the last day's figure.
-            RuleMark(y: .value("Share", share))
-                .foregroundStyle(DailyStyle.shareInk)
-                .lineStyle(DailyStyle.share)
+            if uniform {
+                RuleMark(y: .value("Share", share))
+                    .foregroundStyle(DailyStyle.shareInk)
+                    .lineStyle(DailyStyle.share)
+            } else {
+                // After a restart the share is each day's own: none before it,
+                // part of a day on the day it happened, a whole day's after.
+                ForEach(days.filter { share($0) != nil }) { d in
+                    RuleMark(xStart: .value("From", Date(timeIntervalSince1970: d.t0)),
+                             xEnd: .value("To", Date(timeIntervalSince1970: d.t1)),
+                             y: .value("Share", share(d) ?? 0))
+                        .foregroundStyle(DailyStyle.shareInk)
+                        .lineStyle(DailyStyle.share)
+                }
+            }
             ForEach(segments) { s in
                 RectangleMark(xStart: .value("From", s.from), xEnd: .value("To", s.to),
                               yStart: .value("Low", s.lo), yEnd: .value("High", s.hi))
@@ -152,7 +197,8 @@ struct DailyChart: View {
                         Text(f.text)
                             .font(.system(size: 10, weight: f.over ? .semibold : .regular))
                             .monospacedDigit()
-                            .foregroundStyle(f.over ? Color.red : Color.primary)
+                            .foregroundStyle(f.over ? Color.red
+                                             : (f.before ? Color.secondary : Color.primary))
                             .fixedSize()
                     }
             }
@@ -165,7 +211,7 @@ struct DailyChart: View {
                     .foregroundStyle(Color.primary.opacity(0.85))
                     .lineStyle(DailyStyle.allowance)
                     .annotation(position: capped ? .bottom : .top, alignment: .center, spacing: 2) {
-                        if allowanceLabelFits(avail: avail, capped: capped,
+                        if allowanceLabelFits(avail: avail, capped: capped, share: share(t) ?? share,
                                               figure: figures.first { $0.id == t.t0 }?.y ?? 0) {
                             Text("up to \(Self.pct(avail))")
                                 .font(.system(size: 9)).foregroundStyle(.secondary)
@@ -178,7 +224,8 @@ struct DailyChart: View {
         .chartXScale(domain: axis.start...axis.end)
         .chartYScale(domain: 0...yTop)
         .chartYAxis {
-            AxisMarks(position: .leading, values: [0, share, share * 2].filter { $0 <= yTop }) { v in
+            AxisMarks(position: .leading,
+                      values: [0, shareTop, shareTop * 2].filter { $0 <= yTop }) { v in
                 AxisGridLine().foregroundStyle(Color.secondary.opacity(0.18))
                 AxisValueLabel {
                     if let d = v.as(Double.self) {
@@ -210,7 +257,8 @@ struct DailyChart: View {
     /// Today's "up to" label only when the allowance stands clear of the
     /// share line and of the bar's own figure; the sentence under the chart
     /// says it either way. `figure` is where that figure sits.
-    private func allowanceLabelFits(avail: Double, capped: Bool, figure: Double) -> Bool {
+    private func allowanceLabelFits(avail: Double, capped: Bool, share: Double,
+                                    figure: Double) -> Bool {
         guard abs(avail - share) > 0.5 else { return false }
         let shown = min(avail, yTop)
         // Above the rule normally; below it when the rule is pinned to the top.
@@ -264,18 +312,24 @@ enum DailyStyle {
     static let share = StrokeStyle(lineWidth: 1.2, dash: [4, 3])
     static let shareInk = Color.primary.opacity(0.5)
     static let allowance = StrokeStyle(lineWidth: 1.5, dash: [2, 2])
+    /// A day counted by a meter that has since restarted. Grey whatever the
+    /// window's colour: it is not part of what that colour describes.
+    static let beforeInk = Color.secondary.opacity(0.45)
 }
 
 /// What the bars mean, once at the foot of the drop-down beside BurnLegend.
 /// Neutral swatches, as there: a bar takes its window's colour, which may be
-/// green, amber or orange. "Not sampled" is listed only while some bar has it.
+/// green, amber or orange. "Not sampled" is listed only while some bar has it,
+/// and "before the restart" only in a week whose meter went back to 0%.
 struct DailyLegend: View {
     var unsampled: Bool
+    var restarted: Bool = false
 
     var body: some View {
         HStack(spacing: 14) {
             key(Color.secondary, "measured")
             if unsampled { key(Color.secondary.opacity(0.35), "not sampled, spread evenly") }
+            if restarted { key(DailyStyle.beforeInk, "before the restart") }
             key(Color.red.opacity(0.9), "over the daily share")
             HStack(spacing: 5) {
                 Path { p in p.move(to: .init(x: 0, y: 1)); p.addLine(to: .init(x: 14, y: 1)) }

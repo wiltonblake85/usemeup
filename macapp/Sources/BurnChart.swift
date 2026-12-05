@@ -16,6 +16,9 @@ import SwiftUI
 ///   dotted grey   the reference pace: your working hours, or the clock
 ///   red rule      the cap
 ///   grey rule     now
+///   grey line     only when the meter went back to 0% inside the window:
+///                 what it read before, ending at a dotted rule where it
+///                 restarted. Used, pace and forecast all begin at that rule.
 ///
 /// Colour belongs to what happened. The forecast is a guess, so it stays grey
 /// until it crosses the cap. Before 2026-09-29 it was drawn in the used
@@ -40,6 +43,7 @@ struct BurnChart: View {
     private var observed: [Pt] { pts(window.observed) }
     private var projection: [Pt] { pts(window.projection) }
     private var reference: [Pt] { pts(window.reference) }
+    private var earlier: [Pt] { pts(window.earlier) }
 
     /// Where the forecast lands at reset.
     private var landing: Double? { projection.last?.v }
@@ -75,6 +79,19 @@ struct BurnChart: View {
 
     private func chart(from start: Date, to end: Date) -> some View {
         Chart {
+            // The old meter first, under everything: it is context, and
+            // nothing drawn after it should be hidden by it.
+            ForEach(earlier) { p in
+                LineMark(x: .value("Time", p.t), y: .value("Used", p.v),
+                         series: .value("Line", "earlier"))
+                    .foregroundStyle(BurnStyle.earlierGrey)
+                    .lineStyle(BurnStyle.earlier)
+            }
+            if let r = window.restartAt {
+                RuleMark(x: .value("Restart", Date(timeIntervalSince1970: r)))
+                    .foregroundStyle(Color.secondary.opacity(0.4))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [1, 3]))
+            }
             ForEach(reference) { p in
                 LineMark(x: .value("Time", p.t), y: .value("Used", p.v),
                          series: .value("Line", "pace"))
@@ -187,6 +204,10 @@ enum BurnStyle {
 
     static let forecastGrey = Color.primary.opacity(0.5)
     static let paceGrey = Color.secondary.opacity(0.7)
+    /// What the meter read before it restarted: solid like the used line,
+    /// because it was measured, and grey, because it no longer counts.
+    static let earlier = StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
+    static let earlierGrey = Color.secondary.opacity(0.55)
 
     /// panel.HEADROOM_FROM: above this landing the axis grows past 100.
     static let headroomFrom = 94.0
@@ -200,9 +221,16 @@ enum BurnStyle {
 /// The used swatch stays neutral: the used line takes the window's colour,
 /// which may be green, amber or red, and one swatch cannot be all three.
 struct BurnLegend: View {
+    /// Some window's meter went back to 0% before its reset.
+    var restarted: Bool = false
+
     var body: some View {
         HStack(spacing: 14) {
             key(line(BurnStyle.used), "used")
+            if restarted {
+                key(line(BurnStyle.earlier).foregroundStyle(BurnStyle.earlierGrey),
+                    "used before the restart")
+            }
             key(line(BurnStyle.forecast).foregroundStyle(BurnStyle.forecastGrey), "forecast")
             key(line(BurnStyle.pace).foregroundStyle(BurnStyle.paceGrey), "your pace")
             key(line(StrokeStyle(lineWidth: 1, dash: [2, 3]))

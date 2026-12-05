@@ -10,6 +10,7 @@ cli.py - the usemeup command.
     usemeup prices          show the resolved price table and where it came from
     usemeup agent install   keep it running 24/7 as a macOS LaunchAgent
     usemeup statusline      a Claude Code status line command that records rate limits
+    usemeup plan-change     record a move between plans, so old weeks are converted
 """
 import argparse
 import sys
@@ -123,6 +124,48 @@ def cmd_statusline(args):
     return 0
 
 
+def cmd_plan_change(args):
+    """Record a move from one plan to another, or list what is recorded.
+
+    The time defaults to the last moment the all-models week went back to
+    zero, because that is what a plan change does to the meter and the server
+    has it to the five minutes.
+    """
+    from . import history, plan, store
+    if args.list or not (args.old and args.new):
+        changes = plan.load()
+        if not changes:
+            print("no plan change recorded (%s)." % plan.PATH)
+        for c in changes:
+            print("%s  %s -> %s  one point from before is worth %g now" % (
+                c["at"].astimezone(config.LOCAL_TZ).strftime("%Y-%m-%d %H:%M"),
+                c.get("from"), c.get("to"), c["factor"]))
+        if not args.list:
+            print("\nto record one: usemeup plan-change --from ultra --to max")
+        return 0
+
+    at = args.at
+    if not at:
+        samples, _names = store.all_limit_samples("2000-01-01T00:00:00+00:00")
+        found = history.restarts(samples.get("weekly_all") or [])
+        if not found:
+            print("No moment was found where the weekly meter went back to zero, so the "
+                  "time of the change is not known. Pass it with --at, for example "
+                  "--at 2026-12-05T11:57:00-05:00.")
+            return 1
+        at = found[-1]["at"]
+    try:
+        c = plan.record(args.old, args.new, at, args.factor)
+    except ValueError as e:
+        print("not recorded: %s" % e)
+        return 1
+    print("recorded: %s -> %s at %s." % (
+        c["from"], c["to"], c["at"].astimezone(config.LOCAL_TZ).strftime("%a %b %d, %I:%M %p")))
+    print("one point from before that is now counted as %g. The server picks it up within "
+          "fifteen minutes, or at once when it restarts." % c["factor"])
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="usemeup",
@@ -167,6 +210,17 @@ def main(argv=None):
                         help="Claude Code status line command: records rate limits, prints one line")
     sl.add_argument("--passthrough", help="an existing status line command to keep running")
     sl.set_defaults(fn=cmd_statusline)
+
+    pc = sub.add_parser(
+        "plan-change",
+        help="record a move between plans, so weeks from the old one are converted")
+    pc.add_argument("--from", dest="old", help="the plan you left: pro, max or ultra")
+    pc.add_argument("--to", dest="new", help="the plan you are on now")
+    pc.add_argument("--at", help="when, ISO 8601 (default: the meter's last restart)")
+    pc.add_argument("--factor", type=float,
+                    help="today's points per old point, if the plans are not in the table")
+    pc.add_argument("--list", action="store_true", help="show what is recorded")
+    pc.set_defaults(fn=cmd_plan_change)
 
     args = ap.parse_args(argv)
     if not args.cmd:

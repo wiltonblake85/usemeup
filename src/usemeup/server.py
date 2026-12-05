@@ -62,6 +62,7 @@ from . import daily
 from . import history
 from . import panel
 from . import parse_usage
+from . import plan
 from . import rate_limits
 from . import status
 from . import store
@@ -130,7 +131,12 @@ def _priors():
             secs = {w.get("key"): w.get("window_seconds") for w in wins}
             current = {w.get("key"): history.window_id(w.get("resets_at")) for w in wins}
             samples, _names = store.all_limit_samples("2000-01-01T00:00:00+00:00")
-            out = history.priors(samples, secs, current)
+            # Weeks recorded on an earlier plan are in that plan's points
+            # (plan.py). Weekly windows only: the 5-hour window is never
+            # forecast from history.
+            sc = plan.scale(plan.load())
+            scales = {k: sc for k in secs if sc and str(k).startswith("weekly")}
+            out = history.priors(samples, secs, current, scales)
         except Exception:
             out = {}      # no history is a valid answer; the panel says so
         _cache["priors"], _cache["priors_at"] = out, time.time()
@@ -273,11 +279,16 @@ def _limits_unlocked():
 
     if d.get("windows"):
         try:
+            # First: burn reads each window's restart, if its meter had one.
+            history.attach_restarts(d["windows"], store.limit_samples, plan.load())
+        except Exception as e:
+            d["restart_error"] = "%s: %s" % (type(e).__name__, e)
+        try:
             burn.attach(d["windows"], store.limit_samples)
         except Exception as e:
             d["burn_error"] = "%s: %s" % (type(e).__name__, e)
         try:
-            daily.attach(d["windows"], store.limit_samples)
+            daily.attach(d["windows"], store.limit_samples, scale=plan.scale(plan.load()))
         except Exception as e:
             d["daily_error"] = "%s: %s" % (type(e).__name__, e)
 

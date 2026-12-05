@@ -13,6 +13,7 @@ import os
 from . import config
 from . import coverage
 from . import history
+from . import plan
 from . import pricing as pricing_mod
 from . import store
 
@@ -170,6 +171,10 @@ def api_hours(max_gap_s=900.0):
             return None
         return t.replace(tzinfo=datetime.timezone.utc) if t.tzinfo is None else t
 
+    # Rises recorded on an earlier plan count in today's points (plan.py), so
+    # a plan with half the allowance does not weigh its hours double.
+    sc = plan.scale(plan.load())
+
     hour = [0.0] * 24
     moved = intervals = 0
     covered = 0.0
@@ -191,7 +196,7 @@ def api_hours(max_gap_s=900.0):
                 intervals += 1
                 d = u - pu
                 if d > 0:
-                    hour[t.astimezone(config.LOCAL_TZ).hour] += d
+                    hour[t.astimezone(config.LOCAL_TZ).hour] += d * (sc(t) if sc else 1.0)
                     moved += 1
         prev = (t, u, ra)
 

@@ -48,6 +48,12 @@ struct UsageWindow: Codable, Identifiable {
     let reference: [[Double]]?
     let observed: [[Double]]?
     let projection: [[Double]]?
+    /// When this window's meter went back to 0% before its reset (a plan
+    /// change does that, and Anthropic sometimes does), and what the meter
+    /// read up to then. `observed` and `reference` start at the restart.
+    /// Absent from a server older than 0.1.9 and in any ordinary window.
+    let restartAt: Double?
+    let earlier: [[Double]]?
 
     /// The week as seven bars (panel.daily_view), on weekly windows only, and
     /// only with ?series=1. Absent from a server older than 0.1.8.
@@ -91,7 +97,8 @@ struct UsageWindow: Codable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case key, label, headline, advice, verdict, nudge, tone, state, kicker, detail, basis
-        case t0, t1, now, reference, observed, projection, daily
+        case t0, t1, now, reference, observed, projection, daily, earlier
+        case restartAt = "restart_at"
         case yMax      = "y_max"
         case usedPct   = "used_pct"
         case resetsAt  = "resets_at"
@@ -104,8 +111,16 @@ struct UsageWindow: Codable, Identifiable {
 /// resets, so the seven add up to the week's figure, and each day's share is a
 /// seventh of it. The server (daily.py, panel.daily_view) does every sum and
 /// writes the sentences; the app draws.
+///
+/// In a week whose meter went back to 0% before the reset, the days before
+/// that are marked and carry no share, and each later day carries its own:
+/// the 100% since the restart, spread over the time that was left.
 struct DailyView: Codable {
+    /// A full day's share: a seventh of the week, or after a restart a whole
+    /// day's part of what was left.
     let sharePct: Double?
+    /// Epoch seconds. Set only in a week whose meter restarted.
+    let restartAt: Double?
     let days: [DailyBar]?
     /// "today: 11.0% of a 14.3% share, 3.3% left"
     let today: String?
@@ -116,6 +131,7 @@ struct DailyView: Codable {
     enum CodingKeys: String, CodingKey {
         case days, today, note, error
         case sharePct = "share_pct"
+        case restartAt = "restart_at"
     }
 }
 
@@ -132,10 +148,17 @@ struct DailyBar: Codable, Identifiable {
     let estimatedPct: Double
     /// Today only: the share plus whatever earlier days left unspent.
     let availablePct: Double?
+    /// This day's own share. Absent from a server older than 0.1.9, where
+    /// every day's share is DailyView.sharePct, and on a day before a restart.
+    let sharePct: Double?
+    /// The day ended before the meter went back to 0%: its usage was counted
+    /// by a meter that no longer exists.
+    let beforeRestart: Bool?
 
     var id: Double { t0 }
     var isToday: Bool { status == "today" }
     var isFuture: Bool { status == "future" }
+    var isBefore: Bool { beforeRestart == true }
 
     enum CodingKeys: String, CodingKey {
         case t0, t1, status
@@ -143,6 +166,8 @@ struct DailyBar: Codable, Identifiable {
         case measuredPct = "measured_pct"
         case estimatedPct = "estimated_pct"
         case availablePct = "available_pct"
+        case sharePct = "share_pct"
+        case beforeRestart = "before_restart"
     }
 }
 

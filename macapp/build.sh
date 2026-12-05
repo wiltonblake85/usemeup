@@ -46,7 +46,7 @@ if [ "$SWIFT_ONLY" -eq 0 ]; then
   # Every import in cli.py is lazy and inside a function, so PyInstaller's
   # static scan finds almost nothing. Name the modules explicitly.
   HIDDEN=()
-  for m in agent burn cli config coverage daily history panel parse_usage pricing \
+  for m in agent burn cli config coverage daily history panel parse_usage plan pricing \
            rate_limits server status statusline store verify; do
     HIDDEN+=(--hidden-import "usemeup.$m")
   done
