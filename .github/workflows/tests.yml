@@ -14,8 +14,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The floor the README promises.
-          - { os: ubuntu-latest, python: "3.9" }
+          # The floor the README promises. Pinned to 24.04: ubuntu-latest became
+          # 26.04 in December 2026, and setup-python has no 3.9 build for it.
+          - { os: ubuntu-24.04, python: "3.9" }
           # The newest release.
           - { os: ubuntu-latest, python: "3.13" }
           # What the Mac app bundles: Homebrew python3.12 on Apple silicon.
